@@ -7,19 +7,23 @@ final class MenuBarExtraController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let menu = NSMenu(title: "cmux")
     private let notificationStore: TerminalNotificationStore
+    private let onShowGlobalSearch: (NSStatusBarButton, (() -> Void)?) -> Void
     private let onShowMainWindow: () -> Void
     private let onShowNotifications: () -> Void
     private let onOpenNotification: (TerminalNotification) -> Void
     private let onJumpToLatestUnread: () -> Void
+    private let onOpenTaskManager: () -> Void
     private let onCheckForUpdates: () -> Void
     private let onOpenPreferences: () -> Void
     private let onQuitApp: () -> Void
-    private var notificationsCancellable: AnyCancellable?
+    private var notificationMenuSnapshotCancellable: AnyCancellable?
     private let buildHintTitle: String?
 
     private let stateHintItem = NSMenuItem(title: String(localized: "statusMenu.noUnread", defaultValue: "No unread notifications"), action: nil, keyEquivalent: "")
     private let buildHintItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let globalSearchItem = NSMenuItem(title: String(localized: "statusMenu.searchAllWindows", defaultValue: "Search All Windows..."), action: nil, keyEquivalent: "")
     private let showMainWindowItem = NSMenuItem(title: String(localized: "statusMenu.showCmux", defaultValue: "Show cmux"), action: nil, keyEquivalent: "")
+    private let taskManagerItem = NSMenuItem(title: String(localized: "statusMenu.taskManager", defaultValue: "Task Manager..."), action: nil, keyEquivalent: "")
     private let notificationListSeparator = NSMenuItem.separator()
     private let notificationSectionSeparator = NSMenuItem.separator()
     private let showNotificationsItem = NSMenuItem(title: String(localized: "statusMenu.showNotifications", defaultValue: "Show Notifications"), action: nil, keyEquivalent: "")
@@ -31,23 +35,25 @@ final class MenuBarExtraController: NSObject, NSMenuDelegate {
     private let quitItem = NSMenuItem(title: String(localized: "menu.quitCmux", defaultValue: "Quit cmux"), action: nil, keyEquivalent: "")
 
     private var notificationItems: [NSMenuItem] = []
-    private let maxInlineNotificationItems = 6
-
     init(
         notificationStore: TerminalNotificationStore,
+        onShowGlobalSearch: @escaping (NSStatusBarButton, (() -> Void)?) -> Void,
         onShowMainWindow: @escaping () -> Void,
         onShowNotifications: @escaping () -> Void,
         onOpenNotification: @escaping (TerminalNotification) -> Void,
         onJumpToLatestUnread: @escaping () -> Void,
+        onOpenTaskManager: @escaping () -> Void,
         onCheckForUpdates: @escaping () -> Void,
         onOpenPreferences: @escaping () -> Void,
         onQuitApp: @escaping () -> Void
     ) {
         self.notificationStore = notificationStore
+        self.onShowGlobalSearch = onShowGlobalSearch
         self.onShowMainWindow = onShowMainWindow
         self.onShowNotifications = onShowNotifications
         self.onOpenNotification = onOpenNotification
         self.onJumpToLatestUnread = onJumpToLatestUnread
+        self.onOpenTaskManager = onOpenTaskManager
         self.onCheckForUpdates = onCheckForUpdates
         self.onOpenPreferences = onOpenPreferences
         self.onQuitApp = onQuitApp
@@ -56,18 +62,20 @@ final class MenuBarExtraController: NSObject, NSMenuDelegate {
         super.init()
 
         buildMenu()
-        statusItem.menu = menu
         if let button = statusItem.button {
             button.imagePosition = .imageOnly
             button.imageScaling = .scaleProportionallyDown
             button.image = MenuBarIconRenderer.makeImage(unreadCount: 0)
             button.toolTip = "cmux"
+            button.target = self
+            button.action = #selector(statusItemButtonAction(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
-        notificationsCancellable = notificationStore.$notifications
+        notificationMenuSnapshotCancellable = notificationStore.$notificationMenuSnapshot
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshUI()
+            .sink { [weak self] snapshot in
+                self?.refreshUI(snapshot: snapshot)
             }
 
         refreshUI()
@@ -87,9 +95,17 @@ final class MenuBarExtraController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        globalSearchItem.target = self
+        globalSearchItem.action = #selector(globalSearchAction)
+        menu.addItem(globalSearchItem)
+
         showMainWindowItem.target = self
         showMainWindowItem.action = #selector(showMainWindowAction)
         menu.addItem(showMainWindowItem)
+
+        taskManagerItem.target = self
+        taskManagerItem.action = #selector(taskManagerAction)
+        menu.addItem(taskManagerItem)
 
         menu.addItem(notificationListSeparator)
         notificationSectionSeparator.isHidden = true
@@ -137,17 +153,17 @@ final class MenuBarExtraController: NSObject, NSMenuDelegate {
     }
 
     func removeFromMenuBar() {
-        notificationsCancellable?.cancel()
-        notificationsCancellable = nil
+        notificationMenuSnapshotCancellable?.cancel()
+        notificationMenuSnapshotCancellable = nil
         statusItem.menu = nil
         NSStatusBar.system.removeStatusItem(statusItem)
     }
 
     private func refreshUI() {
-        let snapshot = NotificationMenuSnapshotBuilder.make(
-            notifications: notificationStore.notifications,
-            maxInlineNotificationItems: maxInlineNotificationItems
-        )
+        refreshUI(snapshot: notificationStore.notificationMenuSnapshot)
+    }
+
+    private func refreshUI(snapshot: NotificationMenuSnapshot) {
         let actualUnreadCount = snapshot.unreadCount
 
         let displayedUnreadCount: Int
@@ -160,8 +176,9 @@ final class MenuBarExtraController: NSObject, NSMenuDelegate {
         stateHintItem.title = snapshot.stateHintTitle
         showMainWindowItem.isHidden = !MenuBarOnlySettings.shouldShowMainWindowMenuItem()
 
-        applyShortcut(KeyboardShortcutSettings.shortcut(for: .showNotifications), to: showNotificationsItem)
-        applyShortcut(KeyboardShortcutSettings.shortcut(for: .jumpToUnread), to: jumpToUnreadItem)
+        applyShortcut(KeyboardShortcutSettings.menuShortcut(for: .globalSearch), to: globalSearchItem)
+        applyShortcut(KeyboardShortcutSettings.menuShortcut(for: .showNotifications), to: showNotificationsItem)
+        applyShortcut(KeyboardShortcutSettings.menuShortcut(for: .jumpToUnread), to: jumpToUnreadItem)
 
         jumpToUnreadItem.isEnabled = snapshot.hasUnreadNotifications
         markAllReadItem.isEnabled = snapshot.hasUnreadNotifications
@@ -224,6 +241,32 @@ final class MenuBarExtraController: NSObject, NSMenuDelegate {
         onOpenNotification(payload.notification)
     }
 
+    @objc private func statusItemButtonAction(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else {
+            onShowGlobalSearch(sender, nil)
+            return
+        }
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.type == .rightMouseUp || flags.contains(.control) {
+            refreshUI()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height), in: sender)
+        } else {
+            onShowGlobalSearch(sender, nil)
+        }
+    }
+
+    @discardableResult
+    func toggleGlobalSearchPalette(onDismiss: (() -> Void)? = nil) -> Bool {
+        guard let button = statusItem.button else { return false }
+        onShowGlobalSearch(button, onDismiss)
+        return true
+    }
+
+    @objc private func globalSearchAction() {
+        toggleGlobalSearchPalette()
+    }
+
     @objc private func showMainWindowAction() {
         onShowMainWindow()
     }
@@ -234,6 +277,10 @@ final class MenuBarExtraController: NSObject, NSMenuDelegate {
 
     @objc private func jumpToUnreadAction() {
         onJumpToLatestUnread()
+    }
+
+    @objc private func taskManagerAction() {
+        onOpenTaskManager()
     }
 
     @objc private func markAllReadAction() {
@@ -266,7 +313,7 @@ private final class NotificationMenuItemPayload: NSObject {
     }
 }
 
-struct NotificationMenuSnapshot {
+struct NotificationMenuSnapshot: Equatable {
     let unreadCount: Int
     let hasNotifications: Bool
     let recentNotifications: [TerminalNotification]
@@ -285,18 +332,19 @@ enum NotificationMenuSnapshotBuilder {
 
     static func make(
         notifications: [TerminalNotification],
+        workspaceUnreadIndicatorCount: Int = 0,
         maxInlineNotificationItems: Int = defaultInlineNotificationLimit
     ) -> NotificationMenuSnapshot {
         let unreadCount = notifications.reduce(into: 0) { count, notification in
             if !notification.isRead {
                 count += 1
             }
-        }
+        } + workspaceUnreadIndicatorCount
 
         let inlineLimit = max(0, maxInlineNotificationItems)
         return NotificationMenuSnapshot(
             unreadCount: unreadCount,
-            hasNotifications: !notifications.isEmpty,
+            hasNotifications: !notifications.isEmpty || workspaceUnreadIndicatorCount > 0,
             recentNotifications: Array(notifications.prefix(inlineLimit))
         )
     }
